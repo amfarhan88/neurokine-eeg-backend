@@ -514,15 +514,41 @@ def convert_to_edf(file_bytes: bytes, filename: str, tmp_dir: str) -> tuple[byte
             raw = mne.io.read_raw(in_path, preload=False, verbose=False)
 
         # Extract header info before exporting
+        si = raw.info.get("subject_info") or {}
+        # Parse name: MNE stores first_name + last_name separately
+        fname = (si.get("first_name") or "").strip()
+        lname = (si.get("last_name") or "").strip()
+        patient_name = (fname + " " + lname).strip()
+        # EDF stores everything in a single "his_id" or the local patient field
+        # Fall back to his_id which many systems use for the full name
+        if not patient_name:
+            patient_name = (si.get("his_id") or "").strip()
+        # Sex: MNE uses 0=unknown, 1=male, 2=female
+        sex_map = {0: "", 1: "Male", 2: "Female"}
+        sex_val = sex_map.get(si.get("sex", 0), "")
+        # Birthday: MNE stores as datetime.datetime or None
+        bday = si.get("birthday")
+        birthday_str = bday.strftime("%Y-%m-%d") if bday and hasattr(bday, "strftime") else ""
+        # Study date from meas_date
+        meas = raw.info.get("meas_date")
+        study_date_str = meas.strftime("%Y-%m-%d") if meas and hasattr(meas, "strftime") else ""
+        # Patient ID from file (his_id when name was found separately, or id field)
+        file_patient_id = (si.get("id") or "").strip()
+        if not file_patient_id and not patient_name:
+            file_patient_id = (si.get("his_id") or "").strip()
         header = {
             "n_channels": len(raw.ch_names),
             "channel_names": raw.ch_names[:64],  # cap for JSON size
             "sampling_rate": raw.info["sfreq"],
             "duration_seconds": raw.times[-1] if len(raw.times) else 0,
-            "subject_info": str(raw.info.get("subject_info", "")),
-            "meas_date": str(raw.info.get("meas_date", "")),
             "original_format": fmt,
             "original_filename": filename,
+            # Structured patient metadata from file header
+            "file_patient_name": patient_name,
+            "file_patient_id":   file_patient_id,
+            "file_sex":          sex_val,
+            "file_birthday":     birthday_str,
+            "file_study_date":   study_date_str,
         }
 
         # If already EDF/BDF, return bytes directly (no re-encoding needed)
@@ -615,8 +641,13 @@ async def upload_edf_study(
         "sampling_rate":   header.get("sampling_rate"),
         "duration_seconds":header.get("duration_seconds"),
         "channel_names":   json.dumps(header.get("channel_names", [])),
-        "original_format": header.get("original_format", "edf"),
+        "original_format":   header.get("original_format", "edf"),
         "original_filename": file.filename,
+        # Patient metadata extracted from file header
+        "file_patient_name": header.get("file_patient_name") or None,
+        "file_patient_id":   header.get("file_patient_id")   or None,
+        "file_sex":          header.get("file_sex")           or None,
+        "file_birthday":     header.get("file_birthday")      or None,
     }
     await supa_insert("nk_edf_studies", row, x_nk_doctor_id)
 
