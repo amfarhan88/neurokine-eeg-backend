@@ -717,8 +717,13 @@ async def get_study_header(
 @app.get("/edf/studies/{study_id}/stream")
 async def stream_edf(
     study_id: str,
-    x_nk_doctor_id: str = Header(..., alias="x-nk-doctor-id"),
+    x_nk_doctor_id: Optional[str] = Header(None, alias="x-nk-doctor-id"),
+    doctor_id: Optional[str] = None,
 ):
+    # Accept doctor_id from header or query param (needed for iframe direct fetch)
+    x_nk_doctor_id = x_nk_doctor_id or doctor_id
+    if not x_nk_doctor_id:
+        raise HTTPException(422, "x-nk-doctor-id header or doctor_id query param required")
     """
     Stream the EDF file bytes back to the browser.
     The EDF viewer fetches this URL — same pattern as /api/ephys/<b2_key>.
