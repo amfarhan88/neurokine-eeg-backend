@@ -391,6 +391,12 @@ SUPABASE_ANON = (
     os.environ.get("VITE_SUPABASE_ANON_KEY") or
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlhaWhka3dnb3ZyZ2JuZnJycWpmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQwNTMzNjgsImV4cCI6MjA4OTYyOTM2OH0.P_KF98KQZNRcIi_47IcSf3WeaUhtEAoKuUl-rqCQa_w"
 )
+# Service key for server-side Supabase calls — bypasses RLS correctly
+SUPABASE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_KEY") or
+    os.environ.get("VITE_SUPABASE_ANON_KEY") or
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InlhaWhka3dnb3ZyZ2JuZnJycWpmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQwNTMzNjgsImV4cCI6MjA4OTYyOTM2OH0.P_KF98KQZNRcIi_47IcSf3WeaUhtEAoKuUl-rqCQa_w"
+)
 
 async def get_edf_config(doctor_id: str) -> dict:
     """Read edf_config from nk_clinic_settings for this doctor."""
@@ -398,7 +404,7 @@ async def get_edf_config(doctor_id: str) -> dict:
         res = await client.get(
             f"{SUPABASE_URL}/rest/v1/nk_clinic_settings"
             f"?doctor_id=eq.{doctor_id}&select=settings",
-            headers={"apikey": SUPABASE_ANON, "Authorization": f"Bearer {SUPABASE_ANON}"}
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
         )
         rows = res.json()
         cfg = rows[0]["settings"].get("edf_config") if rows else None
@@ -427,8 +433,8 @@ async def supa_insert(table: str, row: dict, doctor_id: str):
         await client.post(
             f"{SUPABASE_URL}/rest/v1/{table}",
             headers={
-                "apikey": SUPABASE_ANON,
-                "Authorization": f"Bearer {SUPABASE_ANON}",
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {SUPABASE_KEY}",
                 "Content-Type": "application/json",
                 "Prefer": "return=representation",
             },
@@ -440,7 +446,7 @@ async def supa_select(table: str, filters: dict) -> list:
     async with httpx.AsyncClient() as client:
         res = await client.get(
             f"{SUPABASE_URL}/rest/v1/{table}?{qs}&order=created_at.desc",
-            headers={"apikey": SUPABASE_ANON, "Authorization": f"Bearer {SUPABASE_ANON}"}
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
         )
         return res.json()
 
@@ -450,8 +456,8 @@ async def supa_update(table: str, filters: dict, update: dict):
         await client.patch(
             f"{SUPABASE_URL}/rest/v1/{table}?{qs}",
             headers={
-                "apikey": SUPABASE_ANON,
-                "Authorization": f"Bearer {SUPABASE_ANON}",
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {SUPABASE_KEY}",
                 "Content-Type": "application/json",
             },
             json=update
