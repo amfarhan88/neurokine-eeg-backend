@@ -17,6 +17,8 @@ from scipy import signal
 import mne
 
 _REF = {}
+_QRS = np.array([])
+EARS = ("A1", "A2", "M1", "M2")
 
 FS = 256
 EP = 2 * FS                      # 2 s epochs
@@ -92,13 +94,17 @@ def load_montage(path):
     sr = raw.info["sfreq"]
     data = raw.get_data() * 1e6
     labels = list(raw.ch_names)
-    ref, bip = {}, []
+    ref, bip, ecg = {}, [], None
     for i, l in enumerate(labels):
+        if re.search(r"ecg|ekg", l, re.I) and ecg is None:
+            ecg = (data[i], sr)
         if re.search(r"annot|ecg|ekg|emg|eog|photic|resp|spo2|dc\d", l, re.I):
             continue
         c = clean_label(l); parts = c.split("-")
         if len(parts) == 1 and ELEC.match(parts[0]):
             ref[parts[0].upper()] = data[i]
+        elif len(parts) == 2 and parts[1].upper() in EARS and ELEC.match(parts[0]) and parts[0].upper() not in EARS:
+            ref[parts[0].upper()] = data[i]          # electrode recorded against an ear reference
         elif len(parts) == 2 and all(ELEC.match(p) for p in parts):
             bip.append((c, data[i]))
     sos_bp = signal.butter(4, [0.5, 70], btype="band", fs=FS, output="sos")
@@ -118,9 +124,17 @@ def load_montage(path):
             if a.upper() in R and b.upper() in R:
                 n = min(len(R[a.upper()]), len(R[b.upper()]))
                 chans.append((f"{pretty(a)}-{pretty(b)}", R[a.upper()][:n] - R[b.upper()][:n]))
-        montage = "longitudinal bipolar (derived from referential recording)"
-    global _REF
+        montage = "longitudinal bipolar (derived from the ear-referenced / referential recording)"
+    global _REF, _QRS
     _REF = R
+    _QRS = np.array([])
+    if ecg is not None:
+        try:
+            e_ = prep(ecg[0]) if False else to_256(np.asarray(ecg[0], float), ecg[1])
+            e_ = signal.sosfiltfilt(signal.butter(3, [5, 25], btype="band", fs=FS, output="sos"), e_)
+            _QRS = signal.find_peaks(np.abs(e_), height=np.percentile(np.abs(e_), 99) * 0.5, distance=int(0.4 * FS))[0] / FS
+        except Exception:
+            _QRS = np.array([])
     if len(chans) < 8:
         raise ValueError("Could not identify enough 10-20 EEG channels in this file")
     n = min(len(x) for _, x in chans)
@@ -160,13 +174,31 @@ def detect_events(X, labels, art_mask_samples):
     return events
 
 
-def classify_events(events, labels):
+def classify_events(events, labels, carM=None):
+    """Strong candidates only. Drops (workshop rules): single-channel pops (no field), small sharp spikes
+    (<50 uV and <50 ms, 1-2 channels), and events locked to the ECG QRS."""
+    drop = {"pop": 0, "sss": 0, "ecg": 0}; out = []
     for e in events:
         sides = {side_of(labels[c]) for c in e["chs"]}
         regs = {region_of(labels[c]) for c in e["chs"]}
         e["gen"] = e["n"] >= 6 and "L" in sides and "R" in sides and len(regs) >= 2
-        e["strong"] = e["n"] >= 3 or (e["n"] == 2 and len({side_of(labels[c]) for c in e["chs"]} | {region_of(labels[c]) for c in e["chs"]}) >= 2) or e["amp"] >= 120
-    return [e for e in events if e["strong"]]
+        if e["n"] == 1:
+            # electrode pop = one electrode in the referential view with NO field around it; a spike has neighbours following it
+            field = 0
+            if carM is not None:
+                i0 = int(e["t"] * FS); w = np.abs(carM[:, max(0, i0 - 6):i0 + 7]).max(1); field = int((w >= 0.3 * w.max()).sum())
+            if field < 2:
+                drop["pop"] += 1; continue
+            e["n"] = 2
+        if e["n"] <= 2 and e["amp"] < 50 and e["width"] < 50:
+            drop["sss"] += 1; continue
+        if e["n"] <= 2 and len(_QRS) and (np.min(np.abs(_QRS - e["t"])) < 0.06 or np.min(np.abs(_QRS + 0.2 - e["t"])) < 0.06):
+            drop["ecg"] += 1; continue
+        diverse = len(sides | regs) >= 2
+        e["strong"] = e["n"] >= 3 or (e["n"] == 2 and diverse and (e["sw"] or e["amp"] >= 100)) or (e["n"] == 2 and e["amp"] >= 120)
+        if e["strong"]:
+            out.append(e)
+    return out, drop
 
 
 def prevalence(n, total_sec):
@@ -247,20 +279,40 @@ def analyze_recording(path, age_years=None):
         if len(l) and len(r) and n_clean:
             sl, sr_ = float(np.median(slow_rel[l][:, clean])), float(np.median(slow_rel[r][:, clean]))
             for name, a_, b_ in (("left", sl, sr_), ("right", sr_, sl)):
-                if a_ >= 0.45 and a_ / (b_ + 1e-9) >= 2.0:
-                    slowing.append({"site": f"{name} {rg}", "ratio": round(a_ / (b_ + 1e-9), 1), "rel": round(a_, 2)})
+                chs_ = l if name == "left" else r
+                dfrac = float(((bp(P[chs_], 1, 4) / tot[chs_]).mean(0) > 0.45)[clean].mean()) if n_clean else 0
+                if a_ >= 0.45 and a_ / (b_ + 1e-9) >= 2.0 and dfrac >= 0.3:
+                    slowing.append({"site": f"{name} {rg}", "ratio": round(a_ / (b_ + 1e-9), 1), "rel": round(a_, 2), "delta_pct": round(100 * dfrac)})
     metrics["slowing"] = slowing
     bg_slow = rel["delta"] + rel["theta"]
 
     # events
     ev_all = detect_events(X, labels, art_samples)
-    strong = classify_events(ev_all, labels)
+    # focus electrode of each event from the common-average referential view (max amplitude); bipolar gives the phase reversal
+    car_names = [k for k, v in _REF.items() if len(v) >= X.shape[1]]
+    carM = None
+    if len(car_names) >= 8:
+        M = np.stack([_REF[k][:X.shape[1]] for k in car_names]); carM = M - M.mean(0)
+    strong, dropped = classify_events(ev_all, labels, carM)
+    for e in strong:
+        e["focus"] = None
+        if carM is not None:
+            i0 = int(e["t"] * FS); w = carM[:, max(0, i0 - 6):i0 + 7]
+            if w.shape[1]:
+                k = int(np.argmax(np.abs(w).max(1))); e["focus"] = car_names[k]
+        f = e["focus"] or e["ch"].split("-")[0]
+        e["f_side"] = side_of(f); e["f_reg"] = region_of(f)
     gen = [e for e in strong if e["gen"]]; foc = [e for e in strong if not e["gen"]]
     tally = {}
     for e in foc:
-        s = side_of(e["ch"]); k = ("left " if s == "L" else "right " if s == "R" else "") + region_of(e["ch"])
-        tally.setdefault(k, {"n": 0, "chs": {}})["n"] += 1; tally[k]["chs"][e["ch"]] = tally[k]["chs"].get(e["ch"], 0) + 1
+        s = e["f_side"]; k = ("left " if s == "L" else "right " if s == "R" else "") + e["f_reg"]; lab = e["focus"] or e["ch"]
+        tally.setdefault(k, {"n": 0, "chs": {}})["n"] += 1; tally[k]["chs"][lab] = tally[k]["chs"].get(lab, 0) + 1
     sites = sorted(((k, v["n"], max(v["chs"], key=v["chs"].get)) for k, v in tally.items()), key=lambda z: -z[1])
+    nL = sum(1 for e in foc if e["f_side"] == "L"); nR = sum(1 for e in foc if e["f_side"] == "R")
+    lateral = None
+    if nL + nR >= 5:
+        fr_ = max(nL, nR) / (nL + nR)
+        lateral = {"L": nL, "R": nR, "side": "left" if nL > nR else "right", "pct": round(100 * fr_), "lateralised": fr_ >= 0.7}
     prev = prevalence(len(strong), total)
     gts = sorted(e["t"] for e in gen); runs = []
     i = 0
@@ -280,15 +332,16 @@ def analyze_recording(path, age_years=None):
             j += 1
         if j - i + 1 >= 6:
             g = np.diff([e["t"] for e in se[i:j + 1]])
-            if g.std() / g.mean() < 0.3:
+            if g.std() / g.mean() < 0.5:
                 mem = se[i:j + 1]; isg = np.mean([e["gen"] for e in mem]) >= .5
-                L_ = sum(side_of(e["ch"]) == "L" for e in mem); R_ = sum(side_of(e["ch"]) == "R" for e in mem)
-                periodic.append({"kind": "GPDs" if isg else "LPDs (left)" if L_ and not R_ else "LPDs (right)" if R_ and not L_ else "BIPDs", "n": len(mem), "hz": round(1 / g.mean(), 1), "t": mem[0]["t"], "dur": mem[-1]["t"] - mem[0]["t"]})
+                L_ = sum(e["f_side"] == "L" for e in mem); R_ = sum(e["f_side"] == "R" for e in mem)
+                quasi = bool(g.std() / g.mean() >= 0.25)
+                periodic.append({"quasi": quasi, "kind": "GPDs" if isg else "LPDs (left)" if L_ and not R_ else "LPDs (right)" if R_ and not L_ else "BIPDs", "n": len(mem), "hz": round(1 / g.mean(), 1), "cv": round(float(g.std() / g.mean()), 2), "t": mem[0]["t"], "dur": mem[-1]["t"] - mem[0]["t"]})
         i = j + 1
-    metrics.update({"events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
+    metrics.update({"dropped_candidates": dropped, "lateral": lateral, "events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
 
     # rhythmic delta (2 s epochs, narrow 1.5-3.5 Hz peak dominating the band)
-    rd = {"frontal": 0, "posterior": 0, "generalised": 0}
+    rd = {"frontal": 0, "posterior": 0, "generalised": 0, "temporal": 0}
     rd_best = (0, None)
     dshare = bp(P, 1, 4) / tot
     for ep in range(n_ep):
@@ -309,6 +362,8 @@ def analyze_recording(path, age_years=None):
         both = {sides[c] for c in chs} >= {"L", "R"}
         if len(chs) >= 8 and both:
             rd["frontal" if fr >= .35 * len(chs) else "posterior" if po >= .5 * len(chs) else "generalised"] += 1
+        elif sum(regs[c] == "temporal" for c in chs) >= 2 and len({sides[c] for c in chs if regs[c] == "temporal"}) == 1:
+            rd["temporal"] += 1
         elif fr >= 3:
             rd["frontal"] += 1
         elif po >= 3:
@@ -351,8 +406,15 @@ def analyze_recording(path, age_years=None):
     if "hv" in act and act["hv"]["mask"].sum() >= 3 and base_mask.sum() >= 3:
         sl = bp(P, 1, 8).sum(0) / (bp(P, 1, 30).sum(0) + 1e-9)
         act["hv"]["buildup"] = round(float(sl[act["hv"]["mask"]].mean() / (sl[base_mask].mean() + 1e-9)), 2)
+    if "hv" in act and act["hv"].get("buildup") is not None:
+        end = act["hv"]["spans"][-1][1]
+        sl_ = bp(P, 1, 8).sum(0) / (bp(P, 1, 30).sum(0) + 1e-9)
+        post = clean & (t_ep >= end + 60) & (t_ep < end + 150)
+        if post.sum() >= 3 and base_mask.sum() >= 3:
+            act["hv"]["post_ratio"] = round(float(sl_[post].mean() / (sl_[base_mask].mean() + 1e-9)), 2)
     for name in act:
         sp = act[name]["spans"]
+        act[name]["after"] = sum(any(a1 <= e["t"] < a1 + 5 for a0, a1 in sp) for e in strong)
         act[name]["events"] = sum(any(a0 <= e["t"] < a1 for a0, a1 in sp) for e in strong)
         act[name].pop("mask")
     metrics["activation"] = act
@@ -365,7 +427,7 @@ def analyze_recording(path, age_years=None):
         bgopt = "Burst suppression (specify burst rate and suppression ratio)"
     elif pdr is None and bg_slow > 0.6:
         bgopt = "Severely slow (delta predominant, poor reactivity)" if rel["delta"] > rel["theta"] else "Moderately slow (PDR <7 Hz or theta-delta predominance)"
-    elif (pdr and pdr["freq"] < 7) or bg_slow > 0.55:
+    elif (pdr and pdr["freq"] < 6) or bg_slow > 0.55:
         bgopt = "Moderately slow (PDR <7 Hz or theta-delta predominance)"
     elif (pdr and pdr["freq"] < pdr_lo) or (pdr and pdr["freq"] < 8 and grp not in ("elderly", "child", "infant", "neonate")) or bg_slow > 0.4:
         bgopt = "Mildly slow (PDR 7-8 Hz or mild excess theta)"
@@ -409,7 +471,7 @@ def analyze_recording(path, age_years=None):
     # ───────── text ─────────
     mmss = f"{int(total // 60)} min {int(total % 60)} s"
     L = []
-    L.append(f"RECORDING TECHNIQUE: EEG recorded for {mmss} with standard 10-20 electrode placement, {len(labels)} bipolar derivations ({montage}), filtered 0.5-70 Hz with 50 Hz notch for analysis.")
+    L.append(f"RECORDING TECHNIQUE: EEG recorded for {mmss} with standard 10-20 electrode placement, {len(labels)} channels reviewed in longitudinal bipolar (localisation by phase reversal) and common-average referential (amplitude, symmetry and field) montages (source: {montage}), filtered 0.5-70 Hz with 50 Hz notch for analysis.")
     act_txt = []
     if "hv" in act:
         act_txt.append("hyperventilation")
@@ -430,7 +492,7 @@ def analyze_recording(path, age_years=None):
         bgs += " Periods of suppression alternate with high-voltage bursts (burst-suppression pattern)."
     if slowing:
         bgs += " Regional slowing: " + "; ".join(f"{s['site']} (x{s['ratio']} versus the contralateral side)" for s in slowing) + "."
-    for k, lab in (("frontal", "frontal"), ("posterior", "occipital"), ("generalised", "generalised")):
+    for k, lab in (("frontal", "frontal"), ("posterior", "occipital"), ("generalised", "generalised"), ("temporal", "unilateral temporal (TIRDA-like, a marker of temporal lobe epilepsy)")):
         if rd_pct[k] >= 10:
             bgs += f" Intermittent {lab} rhythmic delta activity in about {rd_pct[k]}% of epochs."
     L.append(bgs)
@@ -442,6 +504,8 @@ def analyze_recording(path, age_years=None):
             parts.append(f"{len(gen)} generalised discharge(s)" + (f", including generalised spike-wave run(s) at about {runs[0]['hz']:.1f} Hz lasting up to {max(r['dur'] for r in runs):.1f} s" if runs else ""))
         if sites:
             parts.append("focal discharges over the " + ", ".join(f"{k} region (maximal {ch}, n={n_})" for k, n_, ch in sites[:3]))
+        if lateral:
+            parts.append(("lateralised to the " + lateral["side"] + f" hemisphere ({lateral['pct']}% of focal discharges; L:R {lateral['L']}:{lateral['R']})") if lateral["lateralised"] else f"independent bilateral foci (L:R {lateral['L']}:{lateral['R']}, no hemisphere reaches 70%)")
         L.append(s_ + "; ".join(parts) + f". Overall {prev['n']} event(s) in {mmss}, {prev['rate_per_min']}/min; prevalence {prev['score'] or prev['label']}.")
     else:
         L.append("INTERICTAL FINDINGS: No epileptiform discharges are identified.")
@@ -449,15 +513,21 @@ def analyze_recording(path, age_years=None):
     for p in periodic:
         pr.append(f"{p['kind']} at about {p['hz']} Hz for {p['dur']:.0f} s from {fmt_t(p['t'])}")
     L.append("PERIODIC OR RHYTHMIC PATTERNS: " + ("; ".join(pr) + "." if pr else "None identified."))
-    L.append("EPISODES / CLINICAL EVENTS: " + ("Possible electrographic seizure activity: generalised spike-wave run(s) of 3 s or longer (" + ", ".join(f"{fmt_t(r['t'])} for {r['dur']:.1f} s" for r in runs if r["dur"] >= 3) + ")." if any(r["dur"] >= 3 for r in runs) else "No clinical or electrographic seizures are recorded."))
+    ep_txt = []
+    for r in runs:
+        if r["hz"] > 2.5 and r["dur"] >= 10:
+            ep_txt.append(f"generalised spike-wave at ~{r['hz']:.1f} Hz for {r['dur']:.0f} s from {fmt_t(r['t'])} (meets the ACNS electrographic-seizure criterion: >2.5 Hz for >=10 s)")
+        elif r["dur"] >= 3:
+            ep_txt.append(f"brief generalised spike-wave run ~{r['hz']:.1f} Hz for {r['dur']:.1f} s at {fmt_t(r['t'])}" + (" (>5 s: a clinical correlate, absence, is likely - correlate with the patient's state)" if r["dur"] >= 5 else " (brief rhythmic discharge, shorter than 10 s)"))
+    L.append("EPISODES / CLINICAL EVENTS: " + ("; ".join(ep_txt) + "." if ep_txt else "No clinical or electrographic seizures are recorded."))
     L.append(f"ARTIFACTS: {metrics['artifact_pct']}% of epochs were excluded for muscle/movement or electrode artifact.")
     hv = "HYPERVENTILATION / PHOTIC: "
     hp = []
     if "hv" in act:
         b = act["hv"].get("buildup")
-        hp.append("Hyperventilation " + (f"produced {'a marked' if b and b > 1.5 else 'no marked'} slow-wave build-up (slow-wave power x{b})" if b else "was performed") + (f"; {act['hv']['events']} discharge(s) during the procedure" if act["hv"]["events"] else "; no discharges were provoked"))
+        hp.append("Hyperventilation " + (f"produced {'a marked' if b and b > 1.5 else 'no marked'} slow-wave build-up (slow-wave power x{b})" if b else "was performed") + (f"; {act['hv']['events']} discharge(s) during the procedure" if act["hv"]["events"] else "; no discharges were provoked") + ("; the slow-wave build-up was still present more than 1 minute after hyperventilation ended (prolonged build-up: consider hypoglycaemia or low glucose - last meal >3 h - or cerebral dysfunction)" if (act["hv"].get("post_ratio") or 0) > 1.5 else ""))
     if "photic" in act:
-        hp.append("Photic stimulation: " + (f"{act['photic']['events']} discharge(s) during stimulation" if act["photic"]["events"] else "no photoparoxysmal response"))
+        hp.append("Photic stimulation: " + (f"{act['photic']['events']} discharge(s) during stimulation" + (f", continuing after the stimulus stopped ({act['photic']['after']} within 5 s), a sustained photoparoxysmal response" if act["photic"]["after"] else "") if act["photic"]["events"] else "no photoparoxysmal response"))
     L.append(hv + (". ".join(hp) + "." if hp else "Not performed / not annotated."))
     findings = "\n".join(L)
 
@@ -483,6 +553,14 @@ def analyze_recording(path, age_years=None):
         notes.append("No HV/photic annotations in the file: add activation details manually.")
     if art_ep.mean() > 0.3:
         notes.append("High artifact load: check electrode contact and gain before relying on the measurements.")
+    if dropped["pop"] or dropped["sss"] or dropped["ecg"]:
+        notes.append(f"Candidates rejected automatically: {dropped['pop']} single-channel pop(s) (no field), {dropped['sss']} small sharp spike(s) (<50 uV, <50 ms), {dropped['ecg']} ECG-locked event(s).")
+    if any(str(e.get("focus", "")).upper() in ("FP1", "FP2", "O1", "O2") and e["n"] <= 2 for e in strong):
+        notes.append("Some discharges are maximal at an end-of-chain electrode (Fp1/Fp2/O1/O2): the bipolar reversal may be incomplete. Re-check on the transverse bipolar and average montages before localising.")
+    if metrics["drowsy_pct"] > 10 and strong:
+        notes.append("Part of the record is drowsy/asleep: check that temporal sharp transients are not wicket spikes or rhythmic mid-temporal theta, posterior ones not POSTS, and vertex sharp waves not K-complexes/vertex waves. Benign variants have no after-coming slow wave and do not disturb the background.")
+    if lateral and not lateral["lateralised"]:
+        notes.append("Focal discharges are bilateral: lateralise only with a >=70:30 spike ratio; with bilateral spikes the ipsilateral onset rate falls to about 50%.")
     notes.append("Reactivity (eye opening), sleep staging and morphology-dependent variants are not judged automatically.")
 
     fields = {"ageGroup": {"neonate": "Neonate (0-28 days)", "infant": "Infant (1-12 months)", "child": "Child (1-12 years)", "adolescent": "Adolescent (13-17 years)", "adult": "Adult (18-60 years)", "elderly": "Elderly (>60 years)"}[grp],
@@ -493,7 +571,7 @@ def analyze_recording(path, age_years=None):
               "activation": [n for n in ("hv", "photic") if n in act], "sleepElements": "Sleep spindles" if metrics["spindle_epochs"] >= 3 else "Not recorded",
               "epileptiformActivity": epi, "ilaeGrade": grade, "epilepsyType": etype if strong else "",
               "scoreInterpretation": "Abnormal" if abnormal else "Normal", "scoreSignificance": sig, "scoreInterictal": rows,
-              "ictalActivity": "None" if not any(r["dur"] >= 3 for r in runs) else "Subclinical seizure"}
+              "ictalActivity": "Subclinical seizure" if any(r["hz"] > 2.5 and r["dur"] >= 10 for r in runs) else "None"}
     side_w = lambda k: k.replace("posterior", "posterior (parieto-occipital)")
     loc_parts = [f"{side_w(k)} (maximal {ch}, {n_} discharge(s))" for k, n_, ch in sites[:3]]
     if gen:
