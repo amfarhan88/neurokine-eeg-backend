@@ -16,6 +16,8 @@ from scipy import signal
 
 import mne
 
+import eeg_rules
+
 _REF = {}
 _QRS = np.array([])
 EARS = ("A1", "A2", "M1", "M2")
@@ -287,6 +289,14 @@ def analyze_recording(path, age_years=None):
     bg_slow = rel["delta"] + rel["theta"]
 
     # events
+    # sleep / drowsiness
+    alpha_rel = bp(P[post], 8, 13).mean(0) / (bp(P[post], 1, 30).mean(0) + 1e-9) if len(post) else np.zeros(n_ep)
+    drowsy = clean & (alpha_rel < 0.12) & ((bp(P, 1, 8) / tot).mean(0) > 0.55)
+    cen = np.where(regs == "central")[0]
+    sigma = (bp(P[cen], 11, 15) / (bp(P[cen], 1, 30) + 1e-9)).mean(0) if len(cen) else np.zeros(n_ep)
+    spind = drowsy & (sigma > 0.15)
+    metrics["drowsy_pct"] = round(100 * drowsy.sum() / max(n_clean, 1)); metrics["spindle_epochs"] = int(spind.sum())
+
     ev_all = detect_events(X, labels, art_samples)
     # focus electrode of each event from the common-average referential view (max amplitude); bipolar gives the phase reversal
     car_names = [k for k, v in _REF.items() if len(v) >= X.shape[1]]
@@ -302,6 +312,10 @@ def analyze_recording(path, age_years=None):
                 k = int(np.argmax(np.abs(w).max(1))); e["focus"] = car_names[k]
         f = e["focus"] or e["ch"].split("-")[0]
         e["f_side"] = side_of(f); e["f_reg"] = region_of(f)
+    strong, rinfo = eeg_rules.refine_events(strong, X, labels, carM, car_names, drowsy)
+    decr = eeg_rules.electrodecrement(X, labels, art_samples, side_of)
+    sleepx = eeg_rules.sleep_indices(strong, drowsy, n_ep, total)
+    rm = eeg_rules.rmtd(P, regs, sides, drowsy, clean, bp)
     gen = [e for e in strong if e["gen"]]; foc = [e for e in strong if not e["gen"]]
     tally = {}
     for e in foc:
@@ -338,7 +352,7 @@ def analyze_recording(path, age_years=None):
                 quasi = bool(g.std() / g.mean() >= 0.25)
                 periodic.append({"quasi": quasi, "kind": "GPDs" if isg else "LPDs (left)" if L_ and not R_ else "LPDs (right)" if R_ and not L_ else "BIPDs", "n": len(mem), "hz": round(1 / g.mean(), 1), "cv": round(float(g.std() / g.mean()), 2), "t": mem[0]["t"], "dur": mem[-1]["t"] - mem[0]["t"]})
         i = j + 1
-    metrics.update({"dropped_candidates": dropped, "lateral": lateral, "events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
+    metrics.update({"refine": rinfo, "electrodecrement": decr, "sleep_indices": sleepx, "rmtd": rm, "dropped_candidates": dropped, "lateral": lateral, "events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
 
     # rhythmic delta (2 s epochs, narrow 1.5-3.5 Hz peak dominating the band)
     rd = {"frontal": 0, "posterior": 0, "generalised": 0, "temporal": 0}
@@ -378,14 +392,6 @@ def analyze_recording(path, age_years=None):
     burst = 0.25 < low_f < 0.95 and hi_f > 0.1 and flips >= 6
     ecs = float(np.median(env)) < 10 and low_f > 0.9
     metrics.update({"burst_suppression": bool(burst), "low_voltage_silence": bool(ecs), "env_median_uv": round(float(np.median(env)), 1)})
-
-    # sleep / drowsiness
-    alpha_rel = bp(P[post], 8, 13).mean(0) / (bp(P[post], 1, 30).mean(0) + 1e-9) if len(post) else np.zeros(n_ep)
-    drowsy = clean & (alpha_rel < 0.12) & ((bp(P, 1, 8) / tot).mean(0) > 0.55)
-    cen = np.where(regs == "central")[0]
-    sigma = (bp(P[cen], 11, 15) / (bp(P[cen], 1, 30) + 1e-9)).mean(0) if len(cen) else np.zeros(n_ep)
-    spind = drowsy & (sigma > 0.15)
-    metrics["drowsy_pct"] = round(100 * drowsy.sum() / max(n_clean, 1)); metrics["spindle_epochs"] = int(spind.sum())
 
     # annotations: HV / photic / eyes
     def span(rx):
@@ -496,7 +502,7 @@ def analyze_recording(path, age_years=None):
         if rd_pct[k] >= 10:
             bgs += f" Intermittent {lab} rhythmic delta activity in about {rd_pct[k]}% of epochs."
     L.append(bgs)
-    L.append("SLEEP AND DROWSINESS: " + (f"Drowsiness is present in about {metrics['drowsy_pct']}% of the record" + (", with spindle-range activity" if spind.sum() else "") + "." if metrics["drowsy_pct"] > 10 else "The record is predominantly awake; sleep was not recorded."))
+    L.append("SLEEP AND DROWSINESS: " + (f"Drowsiness is present in about {metrics['drowsy_pct']}% of the record" + (", with spindle-range activity" if spind.sum() else "") + ("; spike-wave index in sleep about %d%%%s; discharge rate %s/min in sleep versus %s/min awake" % (sleepx["swi"], " (85% or more raises the question of electrical status epilepticus in sleep)" if sleepx["swi"] >= 85 else "", sleepx["rate_sleep"], sleepx["rate_awake"]) if sleepx and strong else "") + "." if metrics["drowsy_pct"] > 10 else "The record is predominantly awake; sleep was not recorded."))
     if strong:
         s_ = f"INTERICTAL FINDINGS: Spikes and sharp waves are seen: "
         parts = []
@@ -512,6 +518,10 @@ def analyze_recording(path, age_years=None):
     pr = []
     for p in periodic:
         pr.append(f"{p['kind']} at about {p['hz']} Hz for {p['dur']:.0f} s from {fmt_t(p['t'])}")
+    for r_ in rm:
+        pr.append(("rhythmic mid-temporal theta of drowsiness (benign variant) " if r_["stable"] and r_["drowsy"] else "rhythmic temporal theta, frequency evolving by %+.1f Hz (possible ictal rhythm, review) " % r_["drift"] if not r_["stable"] else "rhythmic temporal theta (stable frequency, state not drowsy) ") + f"~{r_['hz']:g} Hz for {r_['dur']:.0f} s from {fmt_t(r_['t'])}")
+    for d_ in decr:
+        pr.append(f"candidate electrodecrement ({d_['side']}) at {fmt_t(d_['t'])}")
     L.append("PERIODIC OR RHYTHMIC PATTERNS: " + ("; ".join(pr) + "." if pr else "None identified."))
     ep_txt = []
     for r in runs:
@@ -561,6 +571,16 @@ def analyze_recording(path, age_years=None):
         notes.append("Part of the record is drowsy/asleep: check that temporal sharp transients are not wicket spikes or rhythmic mid-temporal theta, posterior ones not POSTS, and vertex sharp waves not K-complexes/vertex waves. Benign variants have no after-coming slow wave and do not disturb the background.")
     if lateral and not lateral["lateralised"]:
         notes.append("Focal discharges are bilateral: lateralise only with a >=70:30 spike ratio; with bilateral spikes the ipsilateral onset rate falls to about 50%.")
+    if rinfo["mimic"]:
+        notes.append("Excluded as possible benign variants (no after-coming slow wave, typical state/site/size): " + ", ".join(f"{k} x{v}" for k, v in rinfo["mimic"].items()) + ". Confirm on the trace.")
+    if rinfo["ifcn_rejected"]:
+        notes.append(f"{rinfo['ifcn_rejected']} doubtful transient(s) did not meet the IFCN counting rule (too few criteria or too few repeats) and were not counted.")
+    if rinfo["eoc_open"]:
+        notes.append(f"{rinfo['eoc_open']} end-of-chain discharge(s) did not reverse on the transverse chain (still unresolved); {rinfo['eoc_resolved']} were resolved.")
+    if sleepx and sleepx["swi"] >= 85:
+        notes.append("Spike-wave index in sleep is 85% or more: consider EE-SWAS/ESES; count properly in NREM sleep on a longer record.")
+    if decr:
+        notes.append("Candidate electrodecrement is an amplitude fall of the non-alpha background: confirm it is not eye opening, arousal, or the end of a high-amplitude burst, and compare left and right.")
     notes.append("Reactivity (eye opening), sleep staging and morphology-dependent variants are not judged automatically.")
 
     fields = {"ageGroup": {"neonate": "Neonate (0-28 days)", "infant": "Infant (1-12 months)", "child": "Child (1-12 years)", "adolescent": "Adolescent (13-17 years)", "adult": "Adult (18-60 years)", "elderly": "Elderly (>60 years)"}[grp],
@@ -605,6 +625,10 @@ def analyze_recording(path, age_years=None):
         items.append({"t": float(act["photic"]["spans"][0][0]), "kind": "activation", "label": "Photic stimulation start"})
     if spind.sum():
         items.append({"t": float(np.argmax(spind) * 2.0), "kind": "sleep", "label": "Spindle-range activity"})
+    for d_ in decr[:2]:
+        items.append({"t": float(d_["t"]), "kind": "electrodecrement", "label": f"Electrodecrement ({d_['side']})"})
+    for r_ in rm[:2]:
+        items.append({"t": float(r_["t"]), "kind": "rhythmic theta", "label": "Temporal theta " + ("(RMTD?)" if r_["stable"] else "(evolving)")})
     items.sort(key=lambda i: i["t"])
     for i, it in enumerate(items):
         it["clock"] = fmt_t(it["t"])
