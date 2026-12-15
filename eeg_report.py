@@ -473,14 +473,21 @@ def analyze_recording(path, age_years=None):
 
     focal_sides = {k.split()[0] for k, _, _ in sites if k.split()[0] in ("left", "right")}
     etype = "Generalised epilepsy" if gen and not foc else "Focal epilepsy" if foc and not gen else "Combined generalised and focal epilepsy" if gen and foc else ""
-    state = "Both" if metrics["drowsy_pct"] > 10 else "Awake"
+    def st_of(evs):
+        if not evs:
+            return "Awake" if metrics["drowsy_pct"] <= 10 else "Both"
+        f_ = sum(1 for e in evs if e.get("drowsy")) / len(evs)
+        return "Sleep" if f_ >= 0.85 else "Awake" if f_ <= 0.15 else "Both"
+    def key_of(e):
+        return ("left " if e["f_side"] == "L" else "right " if e["f_side"] == "R" else "") + e["f_reg"]
+    state = st_of(strong)
     rows = []
     if gen:
-        rows.append({"type": "Generalised spike-wave" if runs else "Generalised sharp transients", "location": "Generalised", "prevalence": prev["score"], "state": state})
+        rows.append({"type": "Generalised spike-wave" if runs else "Generalised sharp transients", "location": "Generalised", "prevalence": prev["score"], "state": st_of([e for e in strong if e["gen"]])})
     for k, n_, ch in sites[:3]:
-        rows.append({"type": "Spikes / sharp waves", "location": f"{k.title()} ({ch})", "prevalence": prevalence(n_, total)["score"], "state": state})
+        rows.append({"type": "Spikes / sharp waves", "location": f"{k.title()} ({ch})", "prevalence": prevalence(n_, total)["score"], "state": st_of([e for e in foc if key_of(e) == k])})
     for p in periodic:
-        rows.append({"type": p["kind"], "location": "", "prevalence": "Frequent", "state": state})
+        rows.append({"type": p["kind"], "location": "", "prevalence": "Frequent", "state": "Sleep" if p.get("drowsy") else ("Both" if metrics["drowsy_pct"] > 10 else "Awake")})
     abnormal = bool(strong or periodic or slowing or burst or ecs or bgopt != "Normal for age" or (pdr and pdr["asym"]))
     sig = ("Epileptiform activity: supports " + (etype.lower() or "epilepsy") + " in the appropriate clinical setting") if strong else ("Non-specific cerebral dysfunction" if abnormal else "None")
 
@@ -670,4 +677,25 @@ def analyze_recording(path, age_years=None):
     items.sort(key=lambda i: i["t"])
     for i, it in enumerate(items):
         it["clock"] = fmt_t(it["t"])
-    return {"ok": True, "metrics": metrics, "review_items": items, "fields": fields, "findingsText": findings, "impression": impression, "review_notes": notes}
+    rec = []
+    sleep_seen = metrics["drowsy_pct"] > 10 or metrics.get("spindle_epochs", 0) > 0
+    focal_sp = [e for e in strong if not e["gen"]]
+    if strong or periodic:
+        rec.append("Correlate with seizure semiology and the clinical course.")
+        if focal_sp or lateral:
+            rec.append("MRI brain with an epilepsy protocol if not already done, to look for a structural substrate at the site of the focus.")
+        if any(e["gen"] for e in strong):
+            rec.append("Generalised discharges: review for photosensitivity and avoid sleep deprivation or other triggers; choose anti-seizure medication appropriate to a generalised syndrome.")
+        if ncse["primary"] or ncse["pattern_le_2_5"]:
+            rec.append("Possible ictal pattern: urgent clinical assessment; if consciousness is altered, consider an IV anti-seizure-medication trial with EEG monitoring.")
+        if periodic:
+            rec.append("Periodic discharges: look for an acute structural, metabolic, infective or toxic cause.")
+    elif slowing or bgopt != "Normal for age":
+        rec.append("Non-specific cerebral dysfunction: correlate clinically; consider neuroimaging, metabolic and drug causes, and repeat the EEG to document change.")
+    else:
+        rec.append("A normal interictal EEG does not exclude epilepsy; if the clinical suspicion persists, repeat with sleep or a prolonged recording.")
+    if not sleep_seen:
+        rec.append("No sleep was captured; a sleep or sleep-deprived EEG would raise the diagnostic yield.")
+    corr = ("Interpret together with the clinical history, examination, medications and neuroimaging. "
+            + ("Interictal epileptiform activity supports the clinical diagnosis of epilepsy but does not by itself give seizure type, aetiology or syndrome; its absence would not have excluded it." if strong else "Findings are not by themselves diagnostic and should be read in the clinical setting."))
+    return {"ok": True, "recommendations": " ".join(rec), "clinicalCorrelation": corr, "metrics": metrics, "review_items": items, "fields": fields, "findingsText": findings, "impression": impression, "review_notes": notes}
