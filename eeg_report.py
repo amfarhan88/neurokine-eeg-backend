@@ -315,6 +315,12 @@ def analyze_recording(path, age_years=None):
     strong, rinfo = eeg_rules.refine_events(strong, X, labels, carM, car_names, drowsy)
     decr = eeg_rules.electrodecrement(X, labels, art_samples, side_of)
     sleepx = eeg_rules.sleep_indices(strong, drowsy, n_ep, total)
+    dee = {}
+    pfa = eeg_rules.paroxysmal_fast(X, art_samples, lambda tt: bool(drowsy[min(int(tt // 2), n_ep - 1)]))
+    bth = eeg_rules.biparietal_theta(P, labels, drowsy, clean, bp)
+    bs_m = eeg_rules.bs_metrics(X)
+    ptp_med = float(np.median(ptp[:, clean])) if n_clean else 0.0
+    hyps = eeg_rules.hypsarrhythmia(age_years, strong, P, clean, bp, regs, rel["delta"] + rel["theta"], ptp_med)
     rm = eeg_rules.rmtd(P, regs, sides, drowsy, clean, bp)
     gen = [e for e in strong if e["gen"]]; foc = [e for e in strong if not e["gen"]]
     tally = {}
@@ -335,7 +341,7 @@ def analyze_recording(path, age_years=None):
         while j + 1 < len(gts) and 0.15 <= gts[j + 1] - gts[j] <= 0.6:
             j += 1
         if j - i + 1 >= 3:
-            runs.append({"t": gts[i], "dur": gts[j] - gts[i], "n": j - i + 1, "hz": (j - i) / max(gts[j] - gts[i], .1)})
+            runs.append({"t": gts[i], "dur": gts[j] - gts[i], "n": j - i + 1, "hz": (j - i) / max(gts[j] - gts[i], .1), "ts": gts[i:j + 1]})
         i = j + 1
     # periodic discharges
     periodic = []
@@ -352,7 +358,7 @@ def analyze_recording(path, age_years=None):
                 quasi = bool(g.std() / g.mean() >= 0.25)
                 periodic.append({"quasi": quasi, "kind": "GPDs" if isg else "LPDs (left)" if L_ and not R_ else "LPDs (right)" if R_ and not L_ else "BIPDs", "n": len(mem), "hz": round(1 / g.mean(), 1), "cv": round(float(g.std() / g.mean()), 2), "t": mem[0]["t"], "dur": mem[-1]["t"] - mem[0]["t"]})
         i = j + 1
-    metrics.update({"refine": rinfo, "electrodecrement": decr, "sleep_indices": sleepx, "rmtd": rm, "dropped_candidates": dropped, "lateral": lateral, "events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
+    metrics.update({"pfa": pfa, "bs_metrics": bs_m, "biparietal_theta": bth, "hypsarrhythmia": hyps, "refine": rinfo, "electrodecrement": decr, "sleep_indices": sleepx, "rmtd": rm, "dropped_candidates": dropped, "lateral": lateral, "events": len(strong), "generalised": len(gen), "focal": len(foc), "sites": sites[:4], "runs": runs[:4], "periodic": periodic[:3], "prevalence": prev})
 
     # rhythmic delta (2 s epochs, narrow 1.5-3.5 Hz peak dominating the band)
     rd = {"frontal": 0, "posterior": 0, "generalised": 0, "temporal": 0}
@@ -520,6 +526,13 @@ def analyze_recording(path, age_years=None):
         pr.append(f"{p['kind']} at about {p['hz']} Hz for {p['dur']:.0f} s from {fmt_t(p['t'])}")
     for r_ in rm:
         pr.append(("rhythmic mid-temporal theta of drowsiness (benign variant) " if r_["stable"] and r_["drowsy"] else "rhythmic temporal theta, frequency evolving by %+.1f Hz (possible ictal rhythm, review) " % r_["drift"] if not r_["stable"] else "rhythmic temporal theta (stable frequency, state not drowsy) ") + f"~{r_['hz']:g} Hz for {r_['dur']:.0f} s from {fmt_t(r_['t'])}")
+    if pfa:
+        ns = sum(b["sleep"] for b in pfa)
+        pr.append(f"generalised paroxysmal fast activity (>=10 Hz) in {len(pfa)} burst(s) of {min(b['dur'] for b in pfa):g}-{max(b['dur'] for b in pfa):g} s" + (f", {ns} in sleep" if ns else "") + f", first at {fmt_t(pfa[0]['t'])}")
+    if hyps:
+        pr.append(f"chaotic high-amplitude (~{hyps['amp_uv']} uV) slowing with multifocal discharges at {hyps['foci']} sites - a hypsarrhythmic pattern (candidate)")
+    if burst and bs_m.get("burst_s"):
+        pr.append(f"burst-suppression: bursts about {bs_m['burst_s']:g} s (peak ~{bs_m['burst_uv']:.0f} uV) alternating with suppression about {bs_m['suppression_s']} s")
     for d_ in decr:
         pr.append(f"candidate electrodecrement ({d_['side']}) at {fmt_t(d_['t'])}")
     L.append("PERIODIC OR RHYTHMIC PATTERNS: " + ("; ".join(pr) + "." if pr else "None identified."))
@@ -529,6 +542,10 @@ def analyze_recording(path, age_years=None):
             ep_txt.append(f"generalised spike-wave at ~{r['hz']:.1f} Hz for {r['dur']:.0f} s from {fmt_t(r['t'])} (meets the ACNS electrographic-seizure criterion: >2.5 Hz for >=10 s)")
         elif r["dur"] >= 3:
             ep_txt.append(f"brief generalised spike-wave run ~{r['hz']:.1f} Hz for {r['dur']:.1f} s at {fmt_t(r['t'])}" + (" (>5 s: a clinical correlate, absence, is likely - correlate with the patient's state)" if r["dur"] >= 5 else " (brief rhythmic discharge, shorter than 10 s)"))
+    for r in runs:
+        ev_ = eeg_rules.run_frequency(r.get("ts", []))
+        if ev_ and ev_["start"] - ev_["end"] >= 0.7:
+            ep_txt.append(f"the spike-wave frequency fell from ~{ev_['start']} to ~{ev_['end']} Hz within the run at {fmt_t(r['t'])} (as in absence seizures)")
     L.append("EPISODES / CLINICAL EVENTS: " + ("; ".join(ep_txt) + "." if ep_txt else "No clinical or electrographic seizures are recorded."))
     L.append(f"ARTIFACTS: {metrics['artifact_pct']}% of epochs were excluded for muscle/movement or electrode artifact.")
     hv = "HYPERVENTILATION / PHOTIC: "
@@ -581,6 +598,11 @@ def analyze_recording(path, age_years=None):
         notes.append("Spike-wave index in sleep is 85% or more: consider EE-SWAS/ESES; count properly in NREM sleep on a longer record.")
     if decr:
         notes.append("Candidate electrodecrement is an amplitude fall of the non-alpha background: confirm it is not eye opening, arousal, or the end of a high-amplitude burst, and compare left and right.")
+    hm = {"burst_suppression": burst, "hypsarrhythmia": bool(hyps), "electrodecrement": bool(decr), "pfa": bool(pfa), "sleep_swi": (sleepx or {}).get("swi", 0),
+          "biparietal_theta": bool(bth), "slow_sw": any(r["hz"] <= 2.5 for r in runs) or any(e["gen"] and False for e in strong), "gen_sw": any(2 <= r["hz"] <= 6 for r in runs)}
+    hints = eeg_rules.syndrome_hints(age_years, hm); metrics["syndrome_hints"] = hints
+    for h_ in hints:
+        notes.append("Pattern-level hint (clinical criteria needed): " + h_)
     notes.append("Reactivity (eye opening), sleep staging and morphology-dependent variants are not judged automatically.")
 
     fields = {"ageGroup": {"neonate": "Neonate (0-28 days)", "infant": "Infant (1-12 months)", "child": "Child (1-12 years)", "adolescent": "Adolescent (13-17 years)", "adult": "Adult (18-60 years)", "elderly": "Elderly (>60 years)"}[grp],

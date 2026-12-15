@@ -179,3 +179,102 @@ def rmtd(P, regs, sides, drowsy, clean, bp):
                          "drowsy": bool(drowsy[i:j + 1].mean() > 0.5), "drift": round(drift, 1)})
         i = j + 1
     return runs[:4]
+
+
+# ───────────── developmental / epileptic encephalopathy patterns (NIMHANS DEE deck, ILAE 2022 syndromes) ─────────────
+def bs_metrics(X):
+    """Burst-suppression durations from the 0.5 s RMS envelope (EIDEE: bursts 150-330 uV for 1-5 s, suppression <5-10 uV for 3-10 s)."""
+    W = FS // 2; nw = X.shape[1] // W
+    env = np.sqrt((X[:, :nw * W].reshape(len(X), nw, W) ** 2).mean(2)).mean(0)
+    sup = env < 10
+    runs = []; i = 0
+    while i < nw:
+        j = i
+        while j + 1 < nw and sup[j + 1] == sup[i]:
+            j += 1
+        runs.append((bool(sup[i]), (j - i + 1) * 0.5)); i = j + 1
+    s = [d for k, d in runs if k][1:-1] or [d for k, d in runs if k]; b = [d for k, d in runs if not k][1:-1] or [d for k, d in runs if not k]
+    return {"suppression_s": round(float(np.median(s)), 1) if s else None, "burst_s": round(float(np.median(b)), 1) if b else None,
+            "burst_uv": round(float(np.percentile(env[~sup], 90) * 2.8), 0) if (~sup).any() else None}
+
+
+def paroxysmal_fast(X, art_samples, drowsy_t):
+    """Generalised paroxysmal fast activity (>=10 Hz bursts, bilateral): LGS / sleep. Bandpass 10-25 Hz vs 30-70 Hz (muscle) in 0.5 s windows."""
+    from scipy import signal as sg
+    f1 = sg.sosfiltfilt(sg.butter(3, [10, 25], btype="band", fs=FS, output="sos"), X, axis=1)
+    f2 = sg.sosfiltfilt(sg.butter(3, [30, 70], btype="band", fs=FS, output="sos"), X, axis=1)
+    W = FS // 2; nw = X.shape[1] // W
+    r1 = np.sqrt((f1[:, :nw * W].reshape(len(X), nw, W) ** 2).mean(2)); r2 = np.sqrt((f2[:, :nw * W].reshape(len(X), nw, W) ** 2).mean(2))
+    g = r1.mean(0); base = np.median(g) + 1e-6
+    frac = (r1 > 3 * np.median(r1, axis=1, keepdims=True) + 3).mean(0)
+    ok = (g > 3 * base) & (frac >= 0.5) & (g / (r2.mean(0) + 1e-6) > 1.5) & (g > 5)
+    if len(art_samples) >= nw * W:
+        ok &= ~np.array([art_samples[k * W:(k + 1) * W].mean() > 0.2 for k in range(nw)])
+    bursts, i = [], 0
+    while i < nw:
+        if not ok[i]:
+            i += 1; continue
+        j = i
+        while j + 1 < nw and ok[j + 1]:
+            j += 1
+        d = (j - i + 1) * 0.5
+        if 0.5 <= d <= 10:
+            bursts.append({"t": i * 0.5, "dur": d, "sleep": bool(drowsy_t(i * 0.5))})
+        i = j + 1
+    return bursts
+
+
+def hypsarrhythmia(age, strong, P, clean, bp, regs, rel_slow, ptp_med):
+    """Candidate hypsarrhythmia: age <2 y, chaotic high-amplitude slowing, no organised rhythm, multifocal discharges."""
+    if age is None or age >= 2 or not clean.any():
+        return None
+    foci = {(e["f_side"], e["f_reg"]) for e in strong}
+    rate = len(strong)
+    if rel_slow >= 0.6 and ptp_med >= 200 and len(foci) >= 3 and rate >= 5:
+        return {"foci": len(foci), "amp_uv": int(ptp_med)}
+    return None
+
+
+def biparietal_theta(P, labels, drowsy, clean, bp):
+    ix = [i for i, l in enumerate(labels) if l.upper().startswith(("P3-", "P4-")) and "O" in l.upper()]
+    if len(ix) < 2:
+        return None
+    awake = clean & ~drowsy
+    if awake.sum() < 10:
+        return None
+    hit = 0
+    for ep in np.where(awake)[0]:
+        p = P[ix, ep].mean(0); k = 8 + int(np.argmax(p[8:14])); peak = p[k - 1:k + 2].mean(); flank = (bp(p, 2.5, 3.5) + bp(p, 8, 9.5)) / 2
+        if peak > 3 * max(flank, 1e-9) and bp(p, 4, 7) / (bp(p, 1, 30) + 1e-9) > 0.25:
+            hit += 1
+    pct = round(100 * hit / awake.sum())
+    return {"pct": pct} if pct >= 40 else None
+
+
+def run_frequency(ts):
+    """Spike-wave run frequency at onset versus termination (Glut1 / absence: ~3.5 Hz falling to ~2.5 Hz)."""
+    ts = np.asarray(ts)
+    if len(ts) < 7:
+        return None
+    a = 1 / float(np.mean(np.diff(ts[:4]))); b = 1 / float(np.mean(np.diff(ts[-4:])))
+    return {"start": round(a, 1), "end": round(b, 1)}
+
+
+def syndrome_hints(age, m):
+    """Pattern-level suggestions only; every one needs the clinical syndrome criteria (ILAE 2022)."""
+    h = []
+    if age is None:
+        return h
+    if age < 0.25 and m.get("burst_suppression"):
+        h.append("Burst-suppression in an infant under 3 months: pattern compatible with early infantile DEE (Ohtahara / early myoclonic encephalopathy); look for KCNQ2, STXBP1, SCN2A and metabolic causes, and consider pyridoxine.")
+    if age < 2 and m.get("hypsarrhythmia"):
+        h.append("Chaotic high-amplitude multifocal pattern under 2 years: candidate hypsarrhythmia (infantile epileptic spasms syndrome); record a sleep EEG and watch for an electrodecremental response with spasms.")
+    if age < 2 and m.get("electrodecrement") and not m.get("hypsarrhythmia"):
+        h.append("Electrodecrement in an infant: correlate with video/EMG for epileptic spasms.")
+    if m.get("slow_sw") and (m.get("pfa") or m.get("sleep_swi", 0) >= 50) and age < 18:
+        h.append("Generalised slow spike-wave (<=2.5 Hz) with paroxysmal fast activity / sleep activation: pattern compatible with Lennox-Gastaut syndrome (needs multiple seizure types and cognitive impairment).")
+    if 2 <= age <= 12 and m.get("sleep_swi", 0) >= 85:
+        h.append("Spike-wave index in sleep 85% or more: DEE-SWAS / EE-SWAS pattern (check for regression); confirm in NREM stage 2 on a dedicated sleep recording.")
+    if 1 <= age <= 10 and m.get("biparietal_theta") and m.get("gen_sw"):
+        h.append("Monomorphic biparietal theta with generalised 2-6 Hz spike-wave bursts: compatible with epilepsy with myoclonic-atonic seizures (Doose); biparietal theta also occurs in normal drowsy children.")
+    return h
