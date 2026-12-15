@@ -797,7 +797,7 @@ from starlette.concurrency import run_in_threadpool
 
 
 @app.post("/analyze-report")
-async def analyze_report(file: UploadFile = File(...), age_years: Optional[float] = None):
+async def analyze_report(file: UploadFile = File(...), age_years: Optional[float] = None, exclude: Optional[str] = None):
     if not file.filename.lower().endswith(('.edf', '.bdf')):
         raise HTTPException(400, "Only EDF and BDF files supported")
     content = await file.read()
@@ -808,7 +808,7 @@ async def analyze_report(file: UploadFile = File(...), age_years: Optional[float
         tmp_path = tmp.name
     try:
         import eeg_report
-        return await run_in_threadpool(eeg_report.analyze_recording, tmp_path, age_years)
+        return await run_in_threadpool(eeg_report.analyze_recording, tmp_path, age_years, exclude)
     except ValueError as e:
         raise HTTPException(422, str(e))
     finally:

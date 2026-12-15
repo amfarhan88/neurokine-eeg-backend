@@ -220,7 +220,8 @@ def prevalence(n, total_sec):
 
 
 # ───────────────────────────── main ─────────────────────────────
-def analyze_recording(path, age_years=None):
+def analyze_recording(path, age_years=None, exclude=None):
+    EX = [(k.strip(), float(t)) for k, t in (x.rsplit(':', 1) for x in (exclude or '').split(',') if ':' in x)]
     labels, X, montage, ann, dur, n_raw = load_montage(path)
     total = X.shape[1] / FS
     n_ep = X.shape[1] // EP
@@ -313,7 +314,21 @@ def analyze_recording(path, age_years=None):
         f = e["focus"] or e["ch"].split("-")[0]
         e["f_side"] = side_of(f); e["f_reg"] = region_of(f)
     strong, rinfo = eeg_rules.refine_events(strong, X, labels, carM, car_names, drowsy)
+    def _chain(evs, t0):
+        evs = sorted(evs, key=lambda e: e["t"]); out = set(); i = next((k for k, e in enumerate(evs) if e["t"] >= t0 - 1.0), None)
+        while i is not None and i < len(evs) and (not out or evs[i]["t"] - evs[i - 1]["t"] <= 0.5):
+            out.add(id(evs[i])); i += 1
+        return out
+    drop_ids = set()
+    for k_, t_ in EX:
+        if k_ == "discharge":
+            drop_ids |= {id(e) for e in strong if abs(e["t"] - t_) <= 1.5}
+        elif k_ == "seizure pattern":
+            drop_ids |= _chain(strong, t_)
+    n_excluded = len(drop_ids)
+    strong = [e for e in strong if id(e) not in drop_ids]
     decr = eeg_rules.electrodecrement(X, labels, art_samples, side_of)
+    decr = [d for d in decr if not any(k_ == "electrodecrement" and abs(d["t"] - t_) <= 5 for k_, t_ in EX)]
     sleepx = eeg_rules.sleep_indices(strong, drowsy, n_ep, total)
     dee = {}
     ncse = None
@@ -323,6 +338,7 @@ def analyze_recording(path, age_years=None):
     ptp_med = float(np.median(ptp[:, clean])) if n_clean else 0.0
     hyps = eeg_rules.hypsarrhythmia(age_years, strong, P, clean, bp, regs, rel["delta"] + rel["theta"], ptp_med)
     rm = eeg_rules.rmtd(P, regs, sides, drowsy, clean, bp)
+    rm = [r_ for r_ in rm if not any(k_ == "rhythmic theta" and r_["t"] - 2 <= t_ <= r_["t"] + r_["dur"] + 2 for k_, t_ in EX)]
     gen = [e for e in strong if e["gen"]]; foc = [e for e in strong if not e["gen"]]
     tally = {}
     for e in foc:
@@ -390,6 +406,8 @@ def analyze_recording(path, age_years=None):
         elif po >= 3:
             rd["posterior"] += 1
     rd_pct = {k: round(100 * v / max(n_clean, 1)) for k, v in rd.items()}
+    if any(k_ == "rhythmic delta" for k_, _ in EX):
+        rd = {k: 0 for k in rd}; rd_pct = {k: 0 for k in rd}; rd_best = (0, None)
     metrics["rhythmic_delta"] = rd_pct
 
     # burst-suppression / low voltage (0.5 s RMS envelope)
@@ -432,6 +450,7 @@ def analyze_recording(path, age_years=None):
         act[name].pop("mask")
     metrics["activation"] = act
 
+    periodic = [p_ for p_ in periodic if not any(k_ == "seizure pattern" and p_["t"] - 1 <= t_ <= p_["t"] + p_["dur"] + 1 for k_, t_ in EX)]
     ncse = eeg_rules.ncse_screen(strong, periodic, total)
     metrics["ncse"] = ncse
 
@@ -624,6 +643,8 @@ def analyze_recording(path, age_years=None):
         notes.append("Pattern-level hint (clinical criteria needed): " + h_)
     if ncse["primary"] or ncse["pattern_le_2_5"]:
         notes.append("NCSE screen: tick the clinical correlate / IV anti-seizure-medication response in the NCSE panel if present; compress the time-base (C key in the viewer, 30-60 s per screen) to see evolution.")
+    if n_excluded or EX:
+        notes.append(f"Re-analysed excluding {len(EX)} finding(s) rejected on the trace ({n_excluded} candidate discharge(s) removed from counts, prevalence and locations).")
     notes.append("Reactivity (eye opening), sleep staging and morphology-dependent variants are not judged automatically.")
 
     fields = {"ageGroup": {"neonate": "Neonate (0-28 days)", "infant": "Infant (1-12 months)", "child": "Child (1-12 years)", "adolescent": "Adolescent (13-17 years)", "adult": "Adult (18-60 years)", "elderly": "Elderly (>60 years)"}[grp],
