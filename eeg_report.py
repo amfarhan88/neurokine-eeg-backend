@@ -289,6 +289,7 @@ def analyze_recording(path, age_years=None):
 
     # rhythmic delta (2 s epochs, narrow 1.5-3.5 Hz peak dominating the band)
     rd = {"frontal": 0, "posterior": 0, "generalised": 0}
+    rd_best = (0, None)
     dshare = bp(P, 1, 4) / tot
     for ep in range(n_ep):
         if not clean[ep]:
@@ -302,6 +303,8 @@ def analyze_recording(path, age_years=None):
                 chs.append(c)
         if len(chs) < 3:
             continue
+        if len(chs) > rd_best[0]:
+            rd_best = (len(chs), ep * 2.0)
         fr = sum(regs[c] == "frontal" for c in chs); po = sum(regs[c] == "posterior" for c in chs)
         both = {sides[c] for c in chs} >= {"L", "R"}
         if len(chs) >= 8 and both:
@@ -491,4 +494,40 @@ def analyze_recording(path, age_years=None):
               "epileptiformActivity": epi, "ilaeGrade": grade, "epilepsyType": etype if strong else "",
               "scoreInterpretation": "Abnormal" if abnormal else "Normal", "scoreSignificance": sig, "scoreInterictal": rows,
               "ictalActivity": "None" if not any(r["dur"] >= 3 for r in runs) else "Subclinical seizure"}
-    return {"ok": True, "metrics": metrics, "fields": fields, "findingsText": findings, "impression": impression, "review_notes": notes}
+    side_w = lambda k: k.replace("posterior", "posterior (parieto-occipital)")
+    loc_parts = [f"{side_w(k)} (maximal {ch}, {n_} discharge(s))" for k, n_, ch in sites[:3]]
+    if gen:
+        loc_parts.insert(0, "generalised / bilateral synchronous")
+    for p_ in periodic:
+        loc_parts.append(p_["kind"])
+    freq_parts = [f"{p_['kind']} ~{p_['hz']} Hz for {p_['dur']:.0f} s from {fmt_t(p_['t'])}" for p_ in periodic]
+    freq_parts += [f"spike-wave run ~{r_['hz']:.1f} Hz for {r_['dur']:.1f} s at {fmt_t(r_['t'])}" for r_ in runs[:2]]
+    if strong:
+        freq_parts.append(f"{prev['rate_per_min']}/min overall ({prev['n']} in {mmss})")
+    fields["epileptiformLocation"] = "; ".join(loc_parts)
+    fields["epileptiformFrequency"] = "; ".join(freq_parts)
+
+    # pages worth verifying on the trace (time in seconds from start)
+    items = []
+    for p_ in periodic[:2]:
+        items.append({"t": round(p_["t"], 1), "kind": "periodic", "label": f"{p_['kind']} ~{p_['hz']} Hz"})
+    for r_ in runs[:2]:
+        items.append({"t": round(r_["t"], 1), "kind": "spike-wave", "label": f"Spike-wave run ~{r_['hz']:.1f} Hz, {r_['dur']:.1f} s"})
+    taken = [i["t"] for i in items]
+    for e in sorted(strong, key=lambda e: (-e["n"], -e["amp"])):
+        if len(items) >= 10:
+            break
+        if all(abs(e["t"] - t0) > 8 for t0 in taken):
+            taken.append(e["t"]); items.append({"t": round(e["t"], 1), "kind": "discharge", "label": f"Candidate discharge {e['ch']}" + (" (generalised)" if e["gen"] else "")})
+    if rd_best[1] is not None and max(rd_pct.values()) >= 10:
+        items.append({"t": round(rd_best[1], 1), "kind": "rhythmic delta", "label": "Rhythmic delta"})
+    if "hv" in act and act["hv"]["spans"]:
+        items.append({"t": float(act["hv"]["spans"][0][0]), "kind": "activation", "label": "Hyperventilation start"})
+    if "photic" in act and act["photic"]["spans"]:
+        items.append({"t": float(act["photic"]["spans"][0][0]), "kind": "activation", "label": "Photic stimulation start"})
+    if spind.sum():
+        items.append({"t": float(np.argmax(spind) * 2.0), "kind": "sleep", "label": "Spindle-range activity"})
+    items.sort(key=lambda i: i["t"])
+    for i, it in enumerate(items):
+        it["clock"] = fmt_t(it["t"])
+    return {"ok": True, "metrics": metrics, "review_items": items, "fields": fields, "findingsText": findings, "impression": impression, "review_notes": notes}
