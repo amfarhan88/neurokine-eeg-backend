@@ -278,3 +278,61 @@ def syndrome_hints(age, m):
     if 1 <= age <= 10 and m.get("biparietal_theta") and m.get("gen_sw"):
         h.append("Monomorphic biparietal theta with generalised 2-6 Hz spike-wave bursts: compatible with epilepsy with myoclonic-atonic seizures (Doose); biparietal theta also occurs in normal drowsy children.")
     return h
+
+
+# ───────────── NCSE screen: Salzburg / ACNS criteria (workshop lecture 08) ─────────────
+def ncse_screen(strong, periodic, total_sec, abs_t=lambda e: e["t"]):
+    """Screens the EEG part of the criteria; the clinical correlate and ASM response are supplied by the reporting physician.
+    Segment = >=4 candidate discharges, gaps <=0.5 s. Primary class: >2.5 Hz for >=10 s. Status duration: one episode
+    >=10 min, or >=12 min in a rolling hour (>=20%). Evolution: frequency / amplitude / spatial change across thirds."""
+    ev = sorted(strong, key=lambda e: e["t"])
+    segs, i = [], 0
+    while i < len(ev):
+        j = i
+        while j + 1 < len(ev) and ev[j + 1]["t"] - ev[j]["t"] <= 0.5:
+            j += 1
+        n = j - i + 1
+        if n >= 4:
+            m = ev[i:j + 1]; t0, t1 = m[0]["t"], m[-1]["t"]; dur = t1 - t0
+            if dur >= 2:
+                segs.append({"t": round(t0, 1), "end": round(t1, 1), "dur": round(dur, 1), "n": n, "hz": round((n - 1) / dur, 2),
+                             "gen": sum(e["gen"] for e in m) / n >= 0.5, "ev": m})
+        i = j + 1
+    for p in periodic:   # periodic discharges are <=2.5 Hz class patterns
+        segs.append({"t": round(p["t"], 1), "end": round(p["t"] + p["dur"], 1), "dur": round(p["dur"], 1), "n": p["n"], "hz": p["hz"], "gen": p["kind"] == "GPDs", "ev": [], "periodic": True})
+
+    def evolution(sg):
+        m = sg["ev"]
+        if len(m) < 9:
+            return None
+        th = np.array_split(np.arange(len(m)), 3); out = {}
+        hz = [((len(ix) - 1) / max(m[ix[-1]]["t"] - m[ix[0]]["t"], 0.1)) for ix in th]
+        am = [float(np.mean([m[k]["amp"] for k in ix])) for ix in th]
+        sp = [len({(m[k].get("f_side"), m[k].get("f_reg")) for k in ix}) for ix in th]
+        mono = lambda v: (v[0] < v[1] < v[2]) or (v[0] > v[1] > v[2])
+        out["frequency"] = bool(mono(hz) and abs(hz[2] - hz[0]) >= 0.5)
+        out["amplitude"] = bool(mono(am) and abs(am[2] - am[0]) / (am[0] + 1e-6) >= 0.3)
+        out["spread"] = bool(sp[2] > sp[0])
+        out["fluct"] = bool(not mono(hz) and (max(hz) - min(hz)) >= 0.5)
+        out["any"] = out["frequency"] or out["amplitude"] or out["spread"]
+        out["hz"] = [round(x, 1) for x in hz]
+        return out
+
+    fast = [s for s in segs if s["hz"] > 2.5 and not s.get("periodic") and s["dur"] >= 10]
+    slow = [s for s in segs if s["hz"] <= 2.5 and s["dur"] >= 10]
+    for sg in segs:
+        sg["evolution"] = evolution(sg)
+    burden = sum(s["dur"] for s in fast)
+    burden_all = sum(s["dur"] for s in fast + slow)
+    longest = max([s["dur"] for s in fast + slow] or [0])
+    # rolling-hour burden (the record may be shorter than an hour: then the whole record is the window)
+    win = min(total_sec, 3600.0)
+    best = 0.0
+    for s0 in segs:
+        a = s0["t"]; b = a + win
+        best = max(best, sum(max(0, min(s["end"], b) - max(s["t"], a)) for s in fast + slow))
+    status_dur = longest >= 600 or (best >= 720 and best / win >= 0.2)
+    clean = [{k: v for k, v in s.items() if k != "ev"} for s in segs]
+    return {"segments": clean[:8], "primary": bool(fast), "pattern_le_2_5": bool(slow), "evolution": any((s["evolution"] or {}).get("any") for s in fast + slow),
+            "fluctuation": any((s["evolution"] or {}).get("fluct") for s in fast + slow), "status_duration": bool(status_dur),
+            "longest_s": round(longest), "burden_s": round(burden_all), "best_window_s": round(best), "window_s": round(win), "burden_pct": round(100 * best / win, 1) if win else 0}

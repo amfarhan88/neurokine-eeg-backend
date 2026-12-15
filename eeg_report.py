@@ -316,6 +316,7 @@ def analyze_recording(path, age_years=None):
     decr = eeg_rules.electrodecrement(X, labels, art_samples, side_of)
     sleepx = eeg_rules.sleep_indices(strong, drowsy, n_ep, total)
     dee = {}
+    ncse = None
     pfa = eeg_rules.paroxysmal_fast(X, art_samples, lambda tt: bool(drowsy[min(int(tt // 2), n_ep - 1)]))
     bth = eeg_rules.biparietal_theta(P, labels, drowsy, clean, bp)
     bs_m = eeg_rules.bs_metrics(X)
@@ -430,6 +431,9 @@ def analyze_recording(path, age_years=None):
         act[name]["events"] = sum(any(a0 <= e["t"] < a1 for a0, a1 in sp) for e in strong)
         act[name].pop("mask")
     metrics["activation"] = act
+
+    ncse = eeg_rules.ncse_screen(strong, periodic, total)
+    metrics["ncse"] = ncse
 
     # ───────── report fields ─────────
     bgopt = "Normal for age"
@@ -546,6 +550,14 @@ def analyze_recording(path, age_years=None):
         ev_ = eeg_rules.run_frequency(r.get("ts", []))
         if ev_ and ev_["start"] - ev_["end"] >= 0.7:
             ep_txt.append(f"the spike-wave frequency fell from ~{ev_['start']} to ~{ev_['end']} Hz within the run at {fmt_t(r['t'])} (as in absence seizures)")
+    if ncse["primary"] or ncse["pattern_le_2_5"]:
+        st = []
+        if ncse["primary"]:
+            st.append("discharges faster than 2.5 Hz lasting 10 s or more (Salzburg/ACNS primary criterion)" + ("; evolution in frequency, amplitude or spread is present" if ncse["evolution"] else ""))
+        if ncse["pattern_le_2_5"]:
+            st.append("periodic or rhythmic discharges at 2.5 Hz or slower lasting 10 s or more" + (", with evolution in frequency, amplitude or spread (secondary criterion met on EEG)" if ncse["evolution"] else (", with fluctuation but no evolution (ictal-interictal continuum)" if ncse["fluctuation"] else ", without evolution")))
+        st.append(f"longest episode {ncse['longest_s']} s; burden {ncse['best_window_s']} s of {ncse['window_s']} s ({ncse['burden_pct']}%)" + ("; duration criterion for status met" if ncse["status_duration"] else ""))
+        ep_txt.append("NCSE screen (EEG criteria only): " + "; ".join(st))
     L.append("EPISODES / CLINICAL EVENTS: " + ("; ".join(ep_txt) + "." if ep_txt else "No clinical or electrographic seizures are recorded."))
     L.append(f"ARTIFACTS: {metrics['artifact_pct']}% of epochs were excluded for muscle/movement or electrode artifact.")
     hv = "HYPERVENTILATION / PHOTIC: "
@@ -603,6 +615,8 @@ def analyze_recording(path, age_years=None):
     hints = eeg_rules.syndrome_hints(age_years, hm); metrics["syndrome_hints"] = hints
     for h_ in hints:
         notes.append("Pattern-level hint (clinical criteria needed): " + h_)
+    if ncse["primary"] or ncse["pattern_le_2_5"]:
+        notes.append("NCSE screen: tick the clinical correlate / IV anti-seizure-medication response in the NCSE panel if present; compress the time-base (C key in the viewer, 30-60 s per screen) to see evolution.")
     notes.append("Reactivity (eye opening), sleep staging and morphology-dependent variants are not judged automatically.")
 
     fields = {"ageGroup": {"neonate": "Neonate (0-28 days)", "infant": "Infant (1-12 months)", "child": "Child (1-12 years)", "adolescent": "Adolescent (13-17 years)", "adult": "Adult (18-60 years)", "elderly": "Elderly (>60 years)"}[grp],
@@ -647,6 +661,8 @@ def analyze_recording(path, age_years=None):
         items.append({"t": float(act["photic"]["spans"][0][0]), "kind": "activation", "label": "Photic stimulation start"})
     if spind.sum():
         items.append({"t": float(np.argmax(spind) * 2.0), "kind": "sleep", "label": "Spindle-range activity"})
+    for sg_ in ncse["segments"][:3]:
+        items.append({"t": float(sg_["t"]), "kind": "seizure pattern", "label": f"{'Periodic' if sg_.get('periodic') else 'Discharge train'} {sg_['hz']} Hz, {sg_['dur']:g} s"})
     for d_ in decr[:2]:
         items.append({"t": float(d_["t"]), "kind": "electrodecrement", "label": f"Electrodecrement ({d_['side']})"})
     for r_ in rm[:2]:
