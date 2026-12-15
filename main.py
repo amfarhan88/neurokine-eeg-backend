@@ -788,3 +788,28 @@ async def delete_edf_study(
         {"deleted_at": __import__("datetime").datetime.utcnow().isoformat()}
     )
     return {"deleted": True, "study_id": study_id}
+
+
+# ══════════════════════════════════════════════════════════════════
+# Rule-based full EEG analysis + report text (no AI) — see eeg_report.py
+# ══════════════════════════════════════════════════════════════════
+from starlette.concurrency import run_in_threadpool
+
+
+@app.post("/analyze-report")
+async def analyze_report(file: UploadFile = File(...), age_years: Optional[float] = None):
+    if not file.filename.lower().endswith(('.edf', '.bdf')):
+        raise HTTPException(400, "Only EDF and BDF files supported")
+    content = await file.read()
+    if len(content) > 100 * 1024 * 1024:
+        raise HTTPException(413, "File too large (max 100MB)")
+    with tempfile.NamedTemporaryFile(suffix=os.path.splitext(file.filename)[1], delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
+    try:
+        import eeg_report
+        return await run_in_threadpool(eeg_report.analyze_recording, tmp_path, age_years)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    finally:
+        os.unlink(tmp_path)
